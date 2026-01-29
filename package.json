@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "start": "node src/index.js",
-    "parse": "node src/index.js"
+    "parse": "node src/index.js",
+    "watch": "node src/watch.js"
   },
   "dependencies": {
     "dotenv": "^16.4.5",
