@@ -17,7 +17,12 @@ const cfg = {
   telegramChatId: process.env.TELEGRAM_CHAT_ID || "",
   maxItems: Number(process.env.WATCH_MAX_ITEMS || 0),
   maxNotifications: Number(process.env.WATCH_MAX_NOTIFICATIONS || 0),
-  telegramMinIntervalMs: Number(process.env.TELEGRAM_MIN_INTERVAL_MS || 1100)
+  telegramMinIntervalMs: Number(process.env.TELEGRAM_MIN_INTERVAL_MS || 1100),
+  defaultMerchantIds: (process.env.DEFAULT_MERCHANT_IDS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean),
+  offersUseById: String(process.env.OFFERS_USE_BY_ID || "").toLowerCase() === "true"
 };
 
 function sleep(ms) {
@@ -27,15 +32,29 @@ function sleep(ms) {
 function buildHeaders(referer) {
   const headers = {
     Accept: "application/json, text/*",
-    "Content-Type": "application/json",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Content-Type": "application/json; charset=UTF-8",
     "User-Agent": "Mozilla/5.0",
     "X-KS-City": cfg.city,
     "X-Description-Enabled": "true",
-    "X-Requested-With": "XMLHttpRequest",
+    Origin: "https://kaspi.kz",
     Referer: referer || `https://kaspi.kz/shop/search/?text=${encodeURIComponent(cfg.text)}`
   };
   if (cfg.cookies) headers.Cookie = cfg.cookies;
   return headers;
+}
+
+function buildShopReferer(link) {
+  if (!link) return null;
+  try {
+    const url = new URL(link, "https://kaspi.kz");
+    const path = url.pathname.startsWith("/shop/")
+      ? url.pathname
+      : `/shop${url.pathname}`;
+    return `https://kaspi.kz${path}${url.search}`;
+  } catch {
+    return null;
+  }
 }
 
 async function fetchJson(url, options = {}) {
@@ -67,15 +86,29 @@ function extractFirstItem(payload) {
   return null;
 }
 
-async function fetchProduct(code) {
+async function fetchProduct(code, refererLink) {
   const url = `${cfg.productUrl}?code=${encodeURIComponent(code)}&c=${cfg.city}`;
-  const headers = buildHeaders();
-  const payload = await fetchJson(url, { headers });
-  return extractFirstItem(payload);
+  const referer = buildShopReferer(refererLink) || undefined;
+  let headers = buildHeaders(referer);
+  try {
+    const payload = await fetchJson(url, { headers });
+    return extractFirstItem(payload);
+  } catch (err) {
+    if (err && err.status === 403 && refererLink && !refererLink.includes("/shop/")) {
+      const altRef = buildShopReferer(refererLink);
+      if (altRef) {
+        headers = buildHeaders(altRef);
+        const payload = await fetchJson(url, { headers });
+        return extractFirstItem(payload);
+      }
+    }
+    throw err;
+  }
 }
 
 function extractOffers(payload) {
   if (!payload) return [];
+  if (Array.isArray(payload)) return payload;
   if (Array.isArray(payload.data)) return payload.data;
   if (Array.isArray(payload.offers)) return payload.offers;
   if (Array.isArray(payload.data?.offers)) return payload.data.offers;
@@ -97,23 +130,43 @@ function buildOfferLink(baseLink, merchantId) {
   }
 }
 
-async function fetchTopOffers(product) {
-  const url = `${cfg.offersUrl}/${encodeURIComponent(product.id)}?c=${cfg.city}`;
-  const headers = buildHeaders(product.shopLink ? `https://kaspi.kz${product.shopLink}` : undefined);
+function normalizeOffers(offers, product) {
+  return offers
+    .map((o) => {
+      const price = o.price ?? o.unitSalePrice ?? o.unitPrice ?? o.offerPrice ?? null;
+      const merchantId = o.merchantId ?? o.merchant?.id ?? o.merchantUID ?? null;
+      const link = o.shopLink
+        ? `https://kaspi.kz${o.shopLink}`
+        : buildOfferLink(product.shopLink ? `https://kaspi.kz${product.shopLink}` : null, merchantId);
+      return { price, merchantId, link };
+    })
+    .filter((o) => o.price && o.link);
+}
+
+async function fetchOffersById(product) {
+  const url = `${cfg.offersUrl}/${encodeURIComponent(product.id)}`;
+  const referer = product.shopLink
+    ? buildShopReferer(`https://kaspi.kz${product.shopLink}`)
+    : undefined;
+  const headers = buildHeaders(referer);
   const body = {
-    cityId: cfg.city,
-    id: product.id,
-    merchantUID: "",
-    limit: 5,
+    cityId: String(cfg.city),
+    id: String(product.id),
+    merchantUID: [],
+    limit: 50,
     page: 0,
-    sort: true,
     product: {
-      brand: product.brand,
+      brand: product.brand || "",
       categoryCodes: product.categoryCodes || [],
       baseProductCodes: product.baseProductCodes || [],
-      groups: product.groups || []
+      groups: product.groups ?? null,
+      productSeries: product.productSeries || []
     },
-    zoneId: cfg.zone,
+    sortOption: "PRICE",
+    highRating: null,
+    searchText: null,
+    isExcellentMerchant: false,
+    zoneId: [cfg.zone],
     installationId: "-1"
   };
 
@@ -124,19 +177,47 @@ async function fetchTopOffers(product) {
   });
 
   const offers = extractOffers(payload);
-  const mapped = offers.map((o) => {
-    const price = o.price ?? o.unitSalePrice ?? o.unitPrice ?? o.offerPrice ?? null;
-    const merchantId = o.merchantId ?? o.merchant?.id ?? o.merchantUID ?? null;
-    const link = o.shopLink
-      ? `https://kaspi.kz${o.shopLink}`
-      : buildOfferLink(product.shopLink ? `https://kaspi.kz${product.shopLink}` : null, merchantId);
-    return { price, merchantId, link };
-  });
+  return normalizeOffers(offers, product);
+}
 
-  return mapped
-    .filter((o) => o.price && o.link)
-    .sort((a, b) => a.price - b.price)
-    .slice(0, 5);
+async function fetchOffersByEntries(product, merchantIds) {
+  const url = `${cfg.offersUrl}`;
+  const referer = product.shopLink
+    ? buildShopReferer(`https://kaspi.kz${product.shopLink}`)
+    : undefined;
+  const headers = buildHeaders(referer);
+  const entries = merchantIds.map((m) => ({ sku: String(product.id), merchantId: String(m) }));
+  const body = {
+    cityId: String(cfg.city),
+    entries,
+    options: ["PRICE"],
+    zoneId: [cfg.zone]
+  };
+  const payload = await fetchJson(url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body)
+  });
+  const offers = extractOffers(payload);
+  return normalizeOffers(offers, product);
+}
+
+async function fetchTopOffers(product, cachedMerchantIds) {
+  const ids = (cachedMerchantIds && cachedMerchantIds.length)
+    ? cachedMerchantIds
+    : cfg.defaultMerchantIds;
+
+  if (ids && ids.length) {
+    const offers = await fetchOffersByEntries(product, ids);
+    return offers.sort((a, b) => a.price - b.price).slice(0, 5);
+  }
+
+  if (cfg.offersUseById) {
+    const offers = await fetchOffersById(product);
+    return offers.sort((a, b) => a.price - b.price).slice(0, 5);
+  }
+
+  return [];
 }
 
 function parseTitleParts(title) {
@@ -213,13 +294,19 @@ async function run() {
   const cursor = Product.find({}).cursor();
   let processed = 0;
   let notified = 0;
-  let offersEnabled = true;
 
   for await (const doc of cursor) {
     if (cfg.maxItems && processed >= cfg.maxItems) break;
     processed += 1;
 
-    const product = await fetchProduct(doc.id);
+    let product;
+    try {
+      product = await fetchProduct(doc.id, doc.link);
+    } catch (err) {
+      console.error(`product error for ${doc.id}:`, err.message);
+      await sleep(cfg.requestDelayMs);
+      continue;
+    }
     if (!product) {
       await sleep(cfg.requestDelayMs);
       continue;
@@ -239,12 +326,25 @@ async function run() {
       const title = product.title || doc.title || "";
       const { model, memory, color } = parseTitleParts(title);
       let offers = [];
-      if (offersEnabled) {
-        try {
-          offers = await fetchTopOffers(product);
-        } catch (err) {
-          console.error(`offers error for ${doc.id}:`, err.message);
-          if (String(err.status) === "403") offersEnabled = false;
+      try {
+        offers = await fetchTopOffers(product, doc.merchantIds || []);
+      } catch (err) {
+        console.error(`offers error for ${doc.id}:`, err.message);
+        offers = [];
+      }
+
+      if (!doc.merchantIds || doc.merchantIds.length === 0) {
+        const merchantIds = [
+          ...new Set(
+            offers
+              .map((o) => o.merchantId)
+              .filter(Boolean)
+              .map(String)
+          )
+        ];
+        if (merchantIds.length) {
+          await Product.updateOne({ id: doc.id }, { $set: { merchantIds } });
+          doc.merchantIds = merchantIds;
         }
       }
 
@@ -285,7 +385,8 @@ async function run() {
           priceFormatted: product.priceFormatted ?? doc.priceFormatted,
           link: product.shopLink ? `https://kaspi.kz${product.shopLink}` : doc.link,
           fetchedAt: new Date(),
-          lastNotifiedPrice: notify ? newPrice : doc.lastNotifiedPrice
+          lastNotifiedPrice: notify ? newPrice : doc.lastNotifiedPrice,
+          merchantIds: doc.merchantIds || []
         }
       }
     );

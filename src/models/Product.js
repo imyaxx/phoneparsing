@@ -11,6 +11,7 @@ const ProductSchema = new mongoose.Schema(
     link: String,
     images: [String],
     merchantName: String,
+    merchantIds: [String],
     lastNotifiedPrice: Number,
     createdTime: Date,
     fetchedAt: Date,

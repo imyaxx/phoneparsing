@@ -1,0 +1,11 @@
+# env
+.env
+
+# dependencies
+node_modules/
+
+# temp
+.tmp_app.js
+
+# misc
+.DS_Store
