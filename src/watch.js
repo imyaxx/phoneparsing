@@ -1,6 +1,7 @@
 import "dotenv/config";
 import mongoose from "mongoose";
 import { fetch } from "undici";
+import { chromium } from "playwright";
 import { Product } from "./models/Product.js";
 
 const cfg = {
@@ -22,7 +23,11 @@ const cfg = {
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean),
-  offersUseById: String(process.env.OFFERS_USE_BY_ID || "").toLowerCase() === "true"
+  offersUseById: String(process.env.OFFERS_USE_BY_ID || "").toLowerCase() === "true",
+  watchLoopDelayMs: Number(process.env.WATCH_LOOP_DELAY_MS || 300000),
+  playwrightEnabled: String(process.env.PLAYWRIGHT_ENABLED || "").toLowerCase() === "true",
+  playwrightHeadless: String(process.env.PLAYWRIGHT_HEADLESS || "true").toLowerCase() === "true",
+  playwrightTimeoutMs: Number(process.env.PLAYWRIGHT_TIMEOUT_MS || 20000)
 };
 
 function sleep(ms) {
@@ -202,13 +207,152 @@ async function fetchOffersByEntries(product, merchantIds) {
   return normalizeOffers(offers, product);
 }
 
+let pw = {
+  browser: null,
+  context: null,
+  page: null
+};
+
+function parseCookieString(cookieStr) {
+  if (!cookieStr) return [];
+  return cookieStr.split(";").map((part) => {
+    const [name, ...rest] = part.trim().split("=");
+    if (!name) return null;
+    return { name, value: rest.join("=") };
+  }).filter(Boolean);
+}
+
+async function getPlaywrightPage() {
+  if (pw.page) return pw.page;
+  pw.browser = await chromium.launch({ headless: cfg.playwrightHeadless });
+  pw.context = await pw.browser.newContext({
+    userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+  });
+  const cookies = parseCookieString(cfg.cookies).map((c) => ({
+    ...c,
+    domain: "kaspi.kz",
+    path: "/"
+  }));
+  if (cookies.length) {
+    await pw.context.addCookies(cookies);
+  }
+  pw.page = await pw.context.newPage();
+  pw.page.setDefaultTimeout(cfg.playwrightTimeoutMs);
+  return pw.page;
+}
+
+async function fetchOffersViaPlaywright(product, merchantIds) {
+  const page = await getPlaywrightPage();
+  const productUrl = product.shopLink
+    ? `https://kaspi.kz/shop${product.shopLink}`
+    : `https://kaspi.kz/shop/p/${product.id}/`;
+  await page.goto(productUrl, { waitUntil: "domcontentloaded" });
+
+  // Try to capture offers directly from page network (most reliable)
+  try {
+    const resp = await page.waitForResponse(
+      (r) => r.url().includes("/yml/offer-view/offers") && r.status() === 200,
+      { timeout: cfg.playwrightTimeoutMs }
+    );
+    const data = await resp.json();
+    const offers = extractOffers(data);
+    const normalized = normalizeOffers(offers, product);
+    if (normalized.length) return normalized;
+  } catch {
+    // fall through to manual fetch
+  }
+
+  const payload = await page.evaluate(
+    async ({ body, url, fallbackUrl, fallbackBody }) => {
+      async function doFetch(targetUrl, payloadBody) {
+        const res = await fetch(targetUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json; charset=UTF-8",
+            "Accept": "application/json, text/*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "X-Description-Enabled": "true",
+            "X-KS-City": payloadBody.cityId || payloadBody?.cityId || "",
+            "X-Requested-With": "XMLHttpRequest",
+            "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\"",
+            "sec-ch-ua-mobile": "?0",
+            "sec-ch-ua-platform": "\"macOS\"",
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "same-origin"
+          },
+          body: JSON.stringify(payloadBody),
+          credentials: "include"
+        });
+        const text = await res.text();
+        if (!res.ok) {
+          return { __error: `HTTP ${res.status}`, __body: text.slice(0, 500) };
+        }
+        try {
+          return JSON.parse(text);
+        } catch {
+          return null;
+        }
+      }
+
+      // Try batch offers first
+      let result = await doFetch(url, body);
+      if (result && result.__error === "HTTP 403") {
+        // Fallback to /offers/{id}
+        result = await doFetch(fallbackUrl, fallbackBody);
+      }
+      return result;
+    },
+    {
+      url: "https://kaspi.kz/yml/offer-view/offers",
+      fallbackUrl: `https://kaspi.kz/yml/offer-view/offers/${encodeURIComponent(product.id)}`,
+      body: {
+        cityId: String(cfg.city),
+        entries: merchantIds.map((m) => ({ sku: String(product.id), merchantId: String(m) })),
+        options: ["PRICE"],
+        zoneId: [cfg.zone]
+      },
+      fallbackBody: {
+        cityId: String(cfg.city),
+        id: String(product.id),
+        merchantUID: [],
+        limit: 50,
+        page: 0,
+        product: {
+          brand: product.brand || "",
+          categoryCodes: product.categoryCodes || [],
+          baseProductCodes: product.baseProductCodes || [],
+          groups: product.groups ?? null,
+          productSeries: product.productSeries || []
+        },
+        sortOption: "PRICE",
+        highRating: null,
+        searchText: null,
+        isExcellentMerchant: false,
+        zoneId: [cfg.zone],
+        installationId: "-1"
+      }
+    }
+  );
+
+  if (payload && payload.__error) {
+    const err = new Error(payload.__error);
+    err.body = payload.__body || "";
+    throw err;
+  }
+  const offers = extractOffers(payload);
+  return normalizeOffers(offers, product);
+}
+
 async function fetchTopOffers(product, cachedMerchantIds) {
   const ids = (cachedMerchantIds && cachedMerchantIds.length)
     ? cachedMerchantIds
     : cfg.defaultMerchantIds;
 
   if (ids && ids.length) {
-    const offers = await fetchOffersByEntries(product, ids);
+    const offers = cfg.playwrightEnabled
+      ? await fetchOffersViaPlaywright(product, ids)
+      : await fetchOffersByEntries(product, ids);
     return offers.sort((a, b) => a.price - b.price).slice(0, 5);
   }
 
@@ -291,114 +435,124 @@ async function sendTelegram(text) {
 async function run() {
   await mongoose.connect(cfg.mongoUri);
 
-  const cursor = Product.find({}).cursor();
-  let processed = 0;
-  let notified = 0;
+  for (;;) {
+    const cursor = Product.find({}).cursor();
+    let processed = 0;
+    let notified = 0;
 
-  for await (const doc of cursor) {
-    if (cfg.maxItems && processed >= cfg.maxItems) break;
-    processed += 1;
+    for await (const doc of cursor) {
+      if (cfg.maxItems && processed >= cfg.maxItems) break;
+      processed += 1;
 
-    let product;
-    try {
-      product = await fetchProduct(doc.id, doc.link);
-    } catch (err) {
-      console.error(`product error for ${doc.id}:`, err.message);
-      await sleep(cfg.requestDelayMs);
-      continue;
-    }
-    if (!product) {
-      await sleep(cfg.requestDelayMs);
-      continue;
-    }
-
-    const newPrice = product.unitSalePrice ?? product.unitPrice ?? null;
-    const oldPrice = doc.price ?? null;
-
-    let notify = false;
-    if (newPrice && oldPrice && newPrice < oldPrice) {
-      if (!doc.lastNotifiedPrice || newPrice < doc.lastNotifiedPrice) {
-        notify = true;
-      }
-    }
-
-    if (notify) {
-      const title = product.title || doc.title || "";
-      const { model, memory, color } = parseTitleParts(title);
-      let offers = [];
+      let product;
       try {
-        offers = await fetchTopOffers(product, doc.merchantIds || []);
+        product = await fetchProduct(doc.id, doc.link);
       } catch (err) {
-        console.error(`offers error for ${doc.id}:`, err.message);
-        offers = [];
+        console.error(`product error for ${doc.id}:`, err.message);
+        await sleep(cfg.requestDelayMs);
+        continue;
+      }
+      if (!product) {
+        await sleep(cfg.requestDelayMs);
+        continue;
       }
 
-      if (!doc.merchantIds || doc.merchantIds.length === 0) {
-        const merchantIds = [
-          ...new Set(
-            offers
-              .map((o) => o.merchantId)
-              .filter(Boolean)
-              .map(String)
-          )
-        ];
-        if (merchantIds.length) {
-          await Product.updateOne({ id: doc.id }, { $set: { merchantIds } });
-          doc.merchantIds = merchantIds;
+      const newPrice = product.unitSalePrice ?? product.unitPrice ?? null;
+      const oldPrice = doc.price ?? null;
+
+      let notify = false;
+      if (newPrice && oldPrice && newPrice < oldPrice) {
+        if (!doc.lastNotifiedPrice || newPrice < doc.lastNotifiedPrice) {
+          notify = true;
         }
       }
 
-      const lines = [];
-      lines.push("Цена снизилась!");
-      if (model) lines.push(`Модель: ${model}`);
-      if (memory) lines.push(`Память: ${memory}`);
-      if (color) lines.push(`Цвет: ${color}`);
-      if (oldPrice) lines.push(`Старая цена: ${formatPrice(oldPrice)}`);
-      if (newPrice) lines.push(`Новая цена: ${formatPrice(newPrice)}`);
-      if (product.shopLink) lines.push(`Товар: https://kaspi.kz${product.shopLink}`);
+      if (notify) {
+        const title = product.title || doc.title || "";
+        const { model, memory, color } = parseTitleParts(title);
+        let offers = [];
+        try {
+          offers = await fetchTopOffers(product, doc.merchantIds || []);
+        } catch (err) {
+          console.error(`offers error for ${doc.id}:`, err.message);
+          offers = [];
+        }
+
+      const newMerchantIds = [
+        ...new Set(
+          offers
+            .map((o) => o.merchantId)
+            .filter(Boolean)
+            .map(String)
+        )
+      ];
+      if (newMerchantIds.length) {
+        const merged = Array.from(new Set([...(doc.merchantIds || []), ...newMerchantIds]));
+        if (merged.length !== (doc.merchantIds || []).length) {
+          await Product.updateOne({ id: doc.id }, { $set: { merchantIds: merged } });
+        }
+        doc.merchantIds = merged;
+      }
+
+        const lines = [];
+        lines.push("Цена снизилась!");
+        if (model) lines.push(`Модель: ${model}`);
+        if (memory) lines.push(`Память: ${memory}`);
+        if (color) lines.push(`Цвет: ${color}`);
+        if (oldPrice) lines.push(`Старая цена: ${formatPrice(oldPrice)}`);
+        if (newPrice) lines.push(`Новая цена: ${formatPrice(newPrice)}`);
+        if (product.shopLink) lines.push(`Товар: https://kaspi.kz${product.shopLink}`);
 
       if (offers.length) {
-        lines.push("Топ-5 по цене:");
+        lines.push("Топ по цене:");
         offers.forEach((o, i) => {
           lines.push(`${i + 1}) ${o.link}`);
         });
-      } else {
-        lines.push("Топ-5 по цене: недоступен");
       }
 
-      await sendTelegram(lines.join("\n"));
-      notified += 1;
-      if (cfg.maxNotifications && notified >= cfg.maxNotifications) {
-        console.log(`notification limit reached: ${notified}`);
-        break;
-      }
-    }
-
-    await Product.updateOne(
-      { id: doc.id },
-      {
-        $set: {
-          title: product.title ?? doc.title,
-          brand: product.brand ?? doc.brand,
-          categoryId: product.categoryId ?? doc.categoryId,
-          price: newPrice ?? doc.price,
-          priceFormatted: product.priceFormatted ?? doc.priceFormatted,
-          link: product.shopLink ? `https://kaspi.kz${product.shopLink}` : doc.link,
-          fetchedAt: new Date(),
-          lastNotifiedPrice: notify ? newPrice : doc.lastNotifiedPrice,
-          merchantIds: doc.merchantIds || []
+        await sendTelegram(lines.join("\n"));
+        notified += 1;
+        if (cfg.maxNotifications && notified >= cfg.maxNotifications) {
+          console.log(`notification limit reached: ${notified}`);
+          break;
         }
       }
-    );
 
-    await sleep(cfg.requestDelayMs);
+      await Product.updateOne(
+        { id: doc.id },
+        {
+          $set: {
+            title: product.title ?? doc.title,
+            brand: product.brand ?? doc.brand,
+            categoryId: product.categoryId ?? doc.categoryId,
+            price: newPrice ?? doc.price,
+            priceFormatted: product.priceFormatted ?? doc.priceFormatted,
+            link: product.shopLink ? `https://kaspi.kz${product.shopLink}` : doc.link,
+            fetchedAt: new Date(),
+            lastNotifiedPrice: notify ? newPrice : doc.lastNotifiedPrice,
+            merchantIds: doc.merchantIds || []
+          }
+        }
+      );
+
+      await sleep(cfg.requestDelayMs);
+    }
+
+    console.log(`watch pass done. processed=${processed} notified=${notified}`);
+    await sleep(cfg.watchLoopDelayMs);
   }
-
-  await mongoose.disconnect();
-  console.log("watch done");
 }
 
 run().catch((err) => {
   console.error(err);
   process.exit(1);
+});
+
+process.on("SIGINT", async () => {
+  try {
+    if (pw.page) await pw.page.close();
+    if (pw.context) await pw.context.close();
+    if (pw.browser) await pw.browser.close();
+  } catch {}
+  process.exit(0);
 });
