@@ -1,0 +1,15 @@
+{
+  "name": "phoneparsing",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/index.js",
+    "parse": "node src/index.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "mongoose": "^8.9.5",
+    "undici": "^7.1.0"
+  }
+}
